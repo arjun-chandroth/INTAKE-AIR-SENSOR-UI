@@ -70,6 +70,7 @@ def read_serial():
                         data = json.loads(line)
                         with data_lock:
                             latest_data = data
+                        print(f"✓ Data: temp={data.get('temperature', 'N/A')}, co2={data.get('co2', 'N/A')}")
                 except json.JSONDecodeError:
                     pass
                 except Exception as e:
