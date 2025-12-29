@@ -6,6 +6,7 @@
 
 #include "esp_log.h"
 #include "driver/i2c.h"
+#include "driver/uart.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_timer.h"
 
@@ -30,6 +31,12 @@
 #define H2S_SENSOR_PIN       34
 #define ODOR_SENSOR_PIN      35
 
+/* MH-Z19E CO2 SENSOR (UART) */
+#define MHZ19_UART_NUM       UART_NUM_2
+#define MHZ19_TXD_PIN        17
+#define MHZ19_RXD_PIN        16
+#define MHZ19_UART_BUF_SIZE  1024
+
 static const char *TAG = "AIR_QUALITY";
 
 /* GLOBAL STATE */
@@ -47,6 +54,7 @@ static int odor_raw = 0;
 static uint16_t pm1_0 = 0;
 static uint16_t pm2_5 = 0;
 static uint16_t pm10 = 0;
+static int co2_ppm = 0;
 
 /* ===== I2C FUNCTIONS ===== */
 static int8_t i2c_read(uint8_t reg, uint8_t *data, uint32_t len, void *intf_ptr)
@@ -132,11 +140,65 @@ static void read_pm25(void)
     pm10 = pm25_cpp_get_pm10();
 }
 
+/* ===== MH-Z19E CO2 SENSOR FUNCTIONS ===== */
+static void mhz19_init(void)
+{
+    uart_config_t uart_config = {
+        .baud_rate = 9600,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    
+    ESP_ERROR_CHECK(uart_driver_install(MHZ19_UART_NUM, MHZ19_UART_BUF_SIZE, MHZ19_UART_BUF_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(MHZ19_UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(MHZ19_UART_NUM, MHZ19_TXD_PIN, MHZ19_RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    
+    /* Disable auto-calibration */
+    uint8_t disable_abc[] = {0xFF, 0x01, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00, 0x86};
+    uart_write_bytes(MHZ19_UART_NUM, (const char *)disable_abc, sizeof(disable_abc));
+    
+    ESP_LOGI(TAG, "MH-Z19E CO2 sensor initialized");
+    vTaskDelay(pdMS_TO_TICKS(3000)); // Warmup delay
+}
+
+static int mhz19_read_co2(void)
+{
+    uint8_t cmd[] = {0xFF, 0x01, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00, 0x79};
+    uint8_t response[9];
+    
+    uart_flush(MHZ19_UART_NUM);
+    uart_write_bytes(MHZ19_UART_NUM, (const char *)cmd, sizeof(cmd));
+    
+    int len = uart_read_bytes(MHZ19_UART_NUM, response, sizeof(response), pdMS_TO_TICKS(1000));
+    
+    if (len == 9 && response[0] == 0xFF && response[1] == 0x86) {
+        int co2 = (response[2] << 8) | response[3];
+        
+        /* Validate reading */
+        if (co2 >= 400 && co2 <= 5000) {
+            return co2;
+        }
+    }
+    
+    return co2_ppm; // Return last valid reading if current is invalid
+}
+
+static void read_co2(void)
+{
+    int new_co2 = mhz19_read_co2();
+    if (new_co2 > 0) {
+        co2_ppm = new_co2;
+    }
+}
+
 /* ===== OUTPUT SENSOR DATA ===== */
 static void print_sensor_data(void)
 {
-    printf("{\"temperature\":%.2f,\"humidity\":%.2f,\"pressure\":%.2f,\"iaq\":%.1f,\"h2s\":%d,\"odor\":%d,\"pm1_0\":%u,\"pm2_5\":%u,\"pm10\":%u}\n",
-           temperature, humidity, pressure, iaq, h2s_raw, odor_raw, pm1_0, pm2_5, pm10);
+    printf("{\"temperature\":%.2f,\"humidity\":%.2f,\"pressure\":%.2f,\"iaq\":%.1f,\"h2s\":%d,\"odor\":%d,\"pm1_0\":%u,\"pm2_5\":%u,\"pm10\":%u,\"co2\":%d}\n",
+           temperature, humidity, pressure, iaq, h2s_raw, odor_raw, pm1_0, pm2_5, pm10, co2_ppm);
 }
 
 /* ===== MAIN TASK ===== */
@@ -159,6 +221,9 @@ void app_main(void)
     
     /* ===== ADC INIT ===== */
     adc_init();
+    
+    /* ===== MH-Z19E CO2 SENSOR INIT ===== */
+    mhz19_init();
     
     /* ===== BME680 INIT ===== */
     memset(&bme_dev, 0, sizeof(bme_dev));
@@ -293,6 +358,9 @@ void app_main(void)
         
         /* Read PM2.5 sensor */
         read_pm25();
+        
+        /* Read CO2 sensor */
+        read_co2();
         
         /* Output JSON */
         print_sensor_data();
